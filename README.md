@@ -80,4 +80,18 @@ mvn verify
 
 JUnit проверяет уникальность кодов, изоляцию владельцев, точную границу лимита и TTL, редактирование, удаление, ошибки ввода, восстановление после перезапуска и работу CLI. В интеграционных тестах браузер и часы подменяются, поэтому сборка подходит для среды без графической оболочки.
 
-`mvn verify` также собирает JAR и запускает Checkstyle для исходников и тестов. GitHub Actions выполняет эту команду на Java 21 при `push` и `pull_request`.
+`mvn verify` также собирает JAR и запускает Checkstyle для исходников и тестов.
+
+## CI/CD
+
+Workflow [CI/CD](.github/workflows/ci-cd.yml) запускается при отправке изменений в любую ветку или отправке тега, при открытии или обновлении pull request и вручную через **Actions → CI/CD → Run workflow**. Сборка на Eclipse Temurin 21 выполняет `mvn --batch-mode --no-transfer-progress verify`. GitHub Actions сохраняет загруженные зависимости Maven в кэше и восстанавливает их в последующих запусках с тем же ключом.
+
+После успешной сборки в разделе **Artifacts** появится артефакт `java-url-shortener`. Скачайте и распакуйте его, чтобы получить `java-url-shortener.zip`.
+
+При отправке тега `v*`, например `v1.0.0`, workflow выполняет ту же сборку и после её успеха публикует `java-url-shortener.zip` в **Releases**.
+
+Распакуйте `java-url-shortener.zip` и перейдите в папку с `java-url-shortener.jar` и `shortener.properties`. Запустите приложение на Java 21.
+
+```powershell
+java -jar java-url-shortener.jar
+```
