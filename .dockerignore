@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!pom.xml
+!shortener.properties
+!src/
+!src/**
+!config/
+!config/**
