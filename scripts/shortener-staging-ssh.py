@@ -26,6 +26,7 @@ IMAGE_PATTERN = r"ghcr\.io/nikndip/java-url-shortener-ci@sha256:[0-9a-f]{64}"
 HOME = "/home/devtracker"
 BASE_URL = "http://localhost:18081/"
 JAVA_OPTIONS = "-Xms32m -Xmx256m"
+BRIDGE_OPTIONS = {"com.docker.network.enable_ipv4": "true", "com.docker.network.enable_ipv6": "false"}
 ENTRYPOINT = ["java", "-Dfile.encoding=UTF-8", "-Djava.awt.headless=true",
               "-jar", "/app/java-url-shortener.jar"]
 COMMAND = ["--http", "--bind", "0.0.0.0", "--port", "8080",
@@ -33,7 +34,7 @@ COMMAND = ["--http", "--bind", "0.0.0.0", "--port", "8080",
 ENVIRONMENT = {"PATH": "/usr/bin:/bin", "HOME": HOME, "LANG": "C.UTF-8"}
 
 
-def docker(*args, missing=False, timeout=60):
+def docker(*args, missing_error=None, timeout=60):
     result = subprocess.run(
         ["/usr/bin/docker", *args], env=ENVIRONMENT, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -42,17 +43,19 @@ def docker(*args, missing=False, timeout=60):
     if result.returncode:
         # Inspect failures must not be interpreted as absence when Docker itself
         # is unavailable. The daemon's explicit missing-object error is required.
-        if missing and ("No such container:" in result.stderr
-                        or "No such volume:" in result.stderr
-                        or "No such network:" in result.stderr
-                        or "No such object:" in result.stderr):
+        if missing_error and result.stderr.strip().endswith(missing_error):
             return None
         raise RuntimeError("Docker operation failed: " + args[0])
     return result.stdout
 
 
 def inspect(kind, name):
-    value = docker(kind, "inspect", name, missing=True)
+    missing_errors = {
+        "container": f"No such container: {name}",
+        "volume": f"get {name}: no such volume",
+        "network": f"network {name} not found",
+    }
+    value = docker(kind, "inspect", name, missing_error=missing_errors[kind])
     return json.loads(value)[0] if value is not None else None
 
 
@@ -72,9 +75,11 @@ def resources():
         own(value, kind)
     if volume and (volume.get("Driver") != "local" or volume.get("Options")):
         raise RuntimeError("Unexpected staging volume configuration")
-    if network and (network.get("Driver") != "bridge" or network.get("Internal")
-                    or network.get("Options") or network.get("EnableIPv6")):
-        raise RuntimeError("Unexpected staging network configuration")
+    if network:
+        options = network.get("Options") or {}
+        if (network.get("Driver") != "bridge" or network.get("Internal") or network.get("EnableIPv6")
+                or any(BRIDGE_OPTIONS.get(key) != value for key, value in options.items())):
+            raise RuntimeError("Unexpected staging network configuration")
     return container, volume, network
 
 
