@@ -2,21 +2,136 @@ name: CI/CD
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the verified image to the Linux server (main only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Scan application and test Java sources
+        run: |
+          mkdir -p "$RUNNER_TEMP/security-sast"
+          mapfile -d '' sources < <(find src -type f -name '*.java' -print0)
+          test "${#sources[@]}" -gt 0
+          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --entrypoint semgrep \
+            --mount "type=bind,source=$PWD,target=/src,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/security-sast,target=/out" \
+            --workdir /src \
+            semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \
+            scan --config p/java --error --strict --metrics=off --disable-version-check \
+            --json-output /out/semgrep.json --sarif-output /out/semgrep.sarif "${sources[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: security-sast
+          path: ${{ runner.temp }}/security-sast/
+          if-no-files-found: warn
+
+  sca:
+    name: SCA (Maven SBOM and Trivy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Resolve direct and transitive dependencies including tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/security-sca"
+          mvn --batch-mode --no-transfer-progress \
+            org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeAggregateBom \
+            -DincludeTestScope=true -DschemaVersion=1.6 -DoutputFormat=json \
+            "-DoutputDirectory=$RUNNER_TEMP/security-sca" -DoutputName=bom -Dcyclonedx.skipAttach=true
+      - name: Fail on HIGH or CRITICAL dependency vulnerabilities
+        run: |
+          docker run --rm \
+            --mount "type=bind,source=$RUNNER_TEMP/security-sca,target=/out" \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            sbom --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
+            --format json --output /out/trivy.json /out/bom.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: security-sca
+          path: ${{ runner.temp }}/security-sca/
+          if-no-files-found: warn
+
+  secrets:
+    name: Secret scanning (Gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan history and checked-out files with redacted reports
+        run: |
+          mkdir -p "$RUNNER_TEMP/security-secrets"
+          scanner=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/src,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/security-secrets,target=/out" \
+            "$scanner" git /src --log-opts=--all --redact=100 --exit-code 1 \
+            --report-format json --report-path /out/gitleaks-git.json --no-banner
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/src,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/security-secrets,target=/out" \
+            "$scanner" dir /src --redact=100 --exit-code 1 \
+            --report-format json --report-path /out/gitleaks-dir.json --no-banner
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: security-secrets
+          path: ${{ runner.temp }}/security-secrets/
+          if-no-files-found: warn
+
+  build:
+    name: Build and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - uses: actions/setup-java@v6
+      - name: Validate an explicit deployment request
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref != 'refs/heads/main'
+        run: |
+          echo '::error::Deployment is allowed only from main.'
+          exit 1
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
@@ -25,12 +140,24 @@ jobs:
       - name: Build, test and check style
         run: mvn --batch-mode --no-transfer-progress verify
 
+      - name: Test SSH inventory validation, redaction and idempotence reporting
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/checkstyle-result.xml
+          if-no-files-found: warn
+
       - name: Package the application
         run: >-
           jar --create --file target/java-url-shortener.zip --no-manifest
           -C target java-url-shortener.jar shortener.properties
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: java-url-shortener
           path: target/java-url-shortener.zip
@@ -38,13 +165,13 @@ jobs:
           overwrite: true
 
   publish:
-    needs: build
+    needs: [build, verify-container]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: java-url-shortener
 
@@ -68,15 +195,17 @@ jobs:
           fi
 
   container:
-    needs: build
-    runs-on: ubuntu-latest
+    name: Build image, E2E and publish
+    needs: [sast, sca, secrets, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
     outputs:
       image: ${{ steps.reference.outputs.image }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
@@ -94,6 +223,32 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable={{is_default_branch}}
 
+      - name: Build and load the candidate image without publishing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha,scope=shortener-container
+          cache-to: type=gha,mode=max,scope=shortener-container
+
+      - name: Test the exact candidate image before publication
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+        run: |
+          set -o pipefail
+          bash scripts/docker-smoke.sh "$IMAGE" 2>&1 | tee container-e2e.log
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: container-e2e
+          path: container-e2e.log
+          if-no-files-found: warn
+
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -102,34 +257,32 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and publish the runtime image
-        id: image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
-          cache-from: type=gha,scope=shortener-container
-          cache-to: type=gha,mode=max,scope=shortener-container
-
-      - name: Record the published image reference
+      - name: Publish the tested image without rebuilding
         if: github.event_name != 'pull_request'
         id: reference
         env:
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}@${DIGEST}" >> "$GITHUB_OUTPUT"
+          TAGS: ${{ steps.metadata.outputs.tags }}
+          IMMUTABLE_TAG: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+        run: |
+          while IFS= read -r tag; do
+            test -n "$tag" && docker push "$tag"
+          done <<< "$TAGS"
+          image=$(docker image inspect "$IMMUTABLE_TAG" --format '{{index .RepoDigests 0}}')
+          [[ "$image" =~ ^ghcr\.io/nikndip/java-url-shortener-ci@sha256:[0-9a-f]{64}$ ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Published tested image: $image" >> "$GITHUB_STEP_SUMMARY"
 
   verify-container:
+    name: Pull and verify the published image
     needs: container
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
@@ -150,8 +303,72 @@ jobs:
 
       - name: Save the container verification log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: docker-verification
           path: docker-verification.log
+          if-no-files-found: warn
+
+  deploy:
+    name: Deploy and verify on Linux
+    needs: [container, verify-container]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.deploy))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    environment: staging
+    concurrency:
+      group: shortener-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Connect to the local VM through the private network
+        if: vars.DEPLOY_NETWORK == 'tailscale'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+          ping: ${{ secrets.SSH_HOST }}
+      - name: Install the pinned Ansible controller
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible-venv"
+          "$RUNNER_TEMP/ansible-venv/bin/pip" install ansible-core==2.19.4
+          echo "$RUNNER_TEMP/ansible-venv/bin" >> "$GITHUB_PATH"
+      - name: Install Docker collections for a standalone Linux target
+        if: vars.DEPLOY_ACCESS != 'restricted'
+        run: |
+          echo "ANSIBLE_COLLECTIONS_PATH=$RUNNER_TEMP/ansible-collections" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/ansible-venv/bin/ansible-galaxy" collection install \
+            -r ansible/requirements.yml -p "$RUNNER_TEMP/ansible-collections"
+      - name: Deploy, confirm idempotence and run remote HTTP E2E
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DEPLOY_ACCESS: ${{ vars.DEPLOY_ACCESS || 'standard' }}
+          SHORTENER_IMAGE: ${{ needs.container.outputs.image }}
+          SHORTENER_BASE_URL: ${{ vars.SHORTENER_BASE_URL || 'http://localhost:8080/' }}
+        run: |
+          python3 scripts/prepare-deploy.py "$RUNNER_TEMP/shortener-deploy"
+          python3 scripts/run-deploy.py "$RUNNER_TEMP/shortener-deploy/inventory.json" deploy-evidence
+      - name: Remove private SSH files
+        if: always()
+        run: |
+          rm -f -- "$RUNNER_TEMP/shortener-deploy/id_deploy" \
+            "$RUNNER_TEMP/shortener-deploy/known_hosts" "$RUNNER_TEMP/shortener-deploy/inventory.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: deploy-evidence
+          path: deploy-evidence/
           if-no-files-found: warn

@@ -23,7 +23,7 @@ docker run --rm --entrypoint sh "$image" -ec '
 printf '%s\n' 'Runtime check: non-root, JRE, no Maven/javac/application sources.'
 
 output=$(printf 'shorten https://example.com/docker-smoke 2\nlist\nwhoami\nexit\n' \
-  | docker run --rm -i "$image")
+  | docker run --rm -i "$image" --cli)
 printf '%s\n' "$output"
 
 grep -Fq 'Короткая ссылка: https://go.example/' <<< "$output"
@@ -34,4 +34,26 @@ if grep -Fq 'Ошибка' <<< "$output"; then
   printf '%s\n' 'Container smoke check failed: CLI reported an error.' >&2
   exit 1
 fi
-printf '%s\n' 'Container smoke check: PASS'
+printf '%s\n' 'Container CLI smoke check: PASS'
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+container="shortener-smoke-$$-${RANDOM}"
+volume="${container}-data"
+state=$(mktemp)
+cleanup() {
+  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker volume rm "$volume" >/dev/null 2>&1 || true
+  rm -f -- "$state"
+}
+trap cleanup EXIT
+
+docker volume create "$volume" >/dev/null
+docker run -d --name "$container" \
+  --mount "type=volume,source=$volume,target=/app/data" \
+  -p 127.0.0.1::8080 "$image" >/dev/null
+endpoint="http://$(docker port "$container" 8080/tcp)"
+python3 "$script_dir/http-e2e.py" prepare "$endpoint" "$state"
+docker restart "$container" >/dev/null
+endpoint="http://$(docker port "$container" 8080/tcp)"
+python3 "$script_dir/http-e2e.py" verify "$endpoint" "$state"
+printf '%s\n' 'Container HTTP smoke check: PASS (health, create, redirects, quota, restart persistence).'

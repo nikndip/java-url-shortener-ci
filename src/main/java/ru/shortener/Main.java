@@ -2,6 +2,7 @@ package ru.shortener;
 
 import ru.shortener.cli.ShortenerCli;
 import ru.shortener.core.ShortenerService;
+import ru.shortener.http.HttpApplication;
 import ru.shortener.infra.AppConfig;
 import ru.shortener.infra.AppLock;
 import ru.shortener.infra.DesktopBrowser;
@@ -16,6 +17,7 @@ import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -29,6 +31,14 @@ public final class Main {
         var encoding = console == null ? StandardCharsets.UTF_8 : console.charset();
         var errors = new PrintWriter(System.err, true, encoding);
         try {
+            if (args.length > 0 && args[0].equals("--http")) {
+                HttpApplication.run(Arrays.copyOfRange(args, 1, args.length),
+                        new PrintWriter(System.out, true, StandardCharsets.UTF_8), errors);
+                return;
+            }
+            if (args.length > 0 && args[0].equals("--cli")) {
+                args = Arrays.copyOfRange(args, 1, args.length);
+            }
             AppConfig config = AppConfig.load(configPath(args));
             BufferedReader input = console == null
                     ? new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))

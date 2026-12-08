@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -118,6 +119,71 @@ class ShortenerServiceTest {
                 service.notifications(FIRST_OWNER));
         assertThrows(IllegalArgumentException.class, () -> service.open(link.code()));
         assertEquals(2, browser.opened.size());
+    }
+
+    @Test
+    void resolvesExactQuotaWithoutOpeningBrowser() throws IOException {
+        ShortenerService service = service("Abcd01");
+        Link link = service.shorten(null, FIRST_TARGET, 2);
+
+        Link firstVisit = service.resolve(service.shortUrl(link.code()).toString());
+        assertEquals(URI.create(FIRST_TARGET), firstVisit.target());
+        assertEquals(1, firstVisit.visits());
+        assertEquals(1, firstVisit.remaining());
+        assertEquals(List.of(firstVisit), service.links(FIRST_OWNER));
+
+        Link finalVisit = service.resolve(link.code());
+        assertEquals(2, finalVisit.visits());
+        assertEquals(0, finalVisit.remaining());
+        assertTrue(service.links(FIRST_OWNER).isEmpty());
+        assertEquals(InactiveReason.LIMIT_REACHED, service.notifications(FIRST_OWNER).getFirst().reason());
+
+        LinkUnavailableException failure = assertThrows(LinkUnavailableException.class,
+                () -> service.resolve(link.code()));
+        assertEquals(InactiveReason.LIMIT_REACHED, failure.reason());
+        assertEquals("Лимит переходов по ссылке исчерпан. Создайте новую короткую ссылку.", failure.getMessage());
+        assertTrue(browser.opened.isEmpty());
+    }
+
+    @Test
+    void resolvingUnknownCodeReportsUnavailableWithoutReason() throws IOException {
+        ShortenerService service = service("Abcd01");
+
+        LinkUnavailableException failure = assertThrows(LinkUnavailableException.class,
+                () -> service.resolve("Missing1"));
+
+        assertNull(failure.reason());
+        assertEquals("Короткая ссылка не найдена.", failure.getMessage());
+        assertTrue(browser.opened.isEmpty());
+    }
+
+    @Test
+    void resolvingInvalidReferenceKeepsValidationError() throws IOException {
+        ShortenerService service = service("Abcd01");
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> service.resolve("https://other.example/Abcd01"));
+
+        assertEquals(IllegalArgumentException.class, failure.getClass());
+        assertEquals("Укажите короткий URL сервиса или код ссылки.", failure.getMessage());
+        assertTrue(browser.opened.isEmpty());
+    }
+
+    @Test
+    void failedResolveSavePreservesFinalVisitForRetry() throws IOException {
+        ShortenerService service = service("Abcd01");
+        Link link = service.shorten(null, FIRST_TARGET, 1);
+        LinkState before = repository.load();
+        repository.failNextSave = true;
+
+        assertThrows(IOException.class, () -> service.resolve(link.code()));
+
+        assertEquals(before, repository.load());
+        assertEquals(List.of(link), service.links(FIRST_OWNER));
+        assertTrue(service.notifications(FIRST_OWNER).isEmpty());
+        assertEquals(1, service.resolve(link.code()).visits());
+        assertEquals(InactiveReason.LIMIT_REACHED, service.notifications(FIRST_OWNER).getFirst().reason());
+        assertTrue(browser.opened.isEmpty());
     }
 
     @Test

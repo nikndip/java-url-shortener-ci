@@ -13,4 +13,6 @@ COPY --from=build --chown=10001:10001 /build/target/java-url-shortener.jar ./jav
 COPY --chown=10001:10001 shortener.properties ./shortener.properties
 USER 10001:10001
 VOLUME ["/app/data"]
+EXPOSE 8080
 ENTRYPOINT ["java", "-Dfile.encoding=UTF-8", "-Djava.awt.headless=true", "-jar", "/app/java-url-shortener.jar"]
+CMD ["--http", "--bind", "0.0.0.0"]

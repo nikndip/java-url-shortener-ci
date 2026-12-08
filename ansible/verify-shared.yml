@@ -1,0 +1,24 @@
+---
+- name: Verify the API on the shared Linux host
+  hosts: shortener
+  connection: local
+  gather_facts: false
+  vars_files:
+    - shared-ssh.yml
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  tasks:
+    - name: Create a test link and check both redirects and quota over SSH
+      ansible.builtin.command:
+        argv: "{{ shortener_ssh_argv + ['verify'] }}"
+      register: shortener_verification
+      changed_when: shortener_verification.stdout == '201 302 302 410'
+      failed_when: >-
+        shortener_verification.rc != 0 or
+        shortener_verification.stdout != '201 302 302 410'
+      no_log: true
+
+    - name: Report the verified HTTP status sequence
+      ansible.builtin.debug:
+        msg: "POST 201 -> GET 302 -> GET 302 -> GET 410"

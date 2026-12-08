@@ -1,0 +1,21 @@
+---
+# These arguments run on the Actions controller. The SSH key only permits the
+# staging commands implemented by the helper installed on the managed host.
+shortener_ssh_argv:
+  - ssh
+  - -T
+  - -o
+  - BatchMode=yes
+  - -o
+  - IdentitiesOnly=yes
+  - -o
+  - StrictHostKeyChecking=yes
+  - -o
+  - "UserKnownHostsFile={{ shortener_ssh_known_hosts }}"
+  - -o
+  - ConnectTimeout=10
+  - -i
+  - "{{ ansible_ssh_private_key_file }}"
+  - -p
+  - "{{ ansible_port | string }}"
+  - "{{ ansible_user }}@{{ ansible_host }}"

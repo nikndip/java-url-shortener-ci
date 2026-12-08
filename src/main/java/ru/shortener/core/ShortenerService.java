@@ -76,16 +76,8 @@ public final class ShortenerService {
     public synchronized Link open(String reference) throws IOException {
         Instant now = clock.instant();
         cleanupExpired(now);
-        Link current = activeLink(reference);
-        Link opened = new Link(current.code(), current.owner(), current.target(), current.limit(),
-                current.visits() + 1, current.expiresAt());
-
         LinkState previous = state;
-        if (opened.remaining() == 0) {
-            retireLink(opened, InactiveReason.LIMIT_REACHED, now);
-        } else {
-            saveWithActiveLink(opened, state.owners());
-        }
+        Link opened = recordVisit(reference, now);
 
         try {
             browser.open(opened.target());
@@ -100,6 +92,12 @@ public final class ShortenerService {
             throw browserFailure;
         }
         return opened;
+    }
+
+    public synchronized Link resolve(String reference) throws IOException {
+        Instant now = clock.instant();
+        cleanupExpired(now);
+        return recordVisit(reference, now);
     }
 
     public synchronized Link update(UUID owner, String reference, String targetOrNull, Integer limitOrNull)
@@ -155,6 +153,18 @@ public final class ShortenerService {
         return cleanupExpired(clock.instant());
     }
 
+    private Link recordVisit(String reference, Instant now) throws IOException {
+        Link current = activeLink(reference);
+        Link visited = new Link(current.code(), current.owner(), current.target(), current.limit(),
+                current.visits() + 1, current.expiresAt());
+        if (visited.remaining() == 0) {
+            retireLink(visited, InactiveReason.LIMIT_REACHED, now);
+        } else {
+            saveWithActiveLink(visited, state.owners());
+        }
+        return visited;
+    }
+
     private int cleanupExpired(Instant now) throws IOException {
         List<Link> expired = state.active().values().stream()
                 .filter(link -> !now.isBefore(link.expiresAt()))
@@ -207,14 +217,14 @@ public final class ShortenerService {
         }
         RetiredLink retired = state.retired().get(code);
         if (retired == null) {
-            throw new IllegalArgumentException("Короткая ссылка не найдена.");
+            throw new LinkUnavailableException("Короткая ссылка не найдена.", null);
         }
         String reason = switch (retired.reason()) {
             case LIMIT_REACHED -> "Лимит переходов по ссылке исчерпан.";
             case EXPIRED -> "Срок действия ссылки истёк.";
             case DELETED -> "Короткая ссылка удалена.";
         };
-        throw new IllegalArgumentException(reason + " Создайте новую короткую ссылку.");
+        throw new LinkUnavailableException(reason + " Создайте новую короткую ссылку.", retired.reason());
     }
 
     private Link ownedLink(UUID owner, String reference) {

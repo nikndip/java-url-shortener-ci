@@ -1,0 +1,106 @@
+---
+- name: Deploy the published URL shortener image
+  hosts: shortener
+  gather_facts: false
+  become: false
+  module_defaults:
+    group/community.docker.docker:
+      docker_host: unix:///var/run/docker.sock
+  vars:
+    shortener_image: "{{ lookup('ansible.builtin.env', 'SHORTENER_IMAGE', default='') }}"
+    shortener_base_url: >-
+      {{ lookup('ansible.builtin.env', 'SHORTENER_BASE_URL', default='')
+         | default('http://localhost:8080/', true) }}
+    shortener_host_bind: "127.0.0.1"
+    shortener_host_port: 8080
+    shortener_data_volume: shortener-data
+
+  pre_tasks:
+    - name: Require an immutable image from the project registry
+      ansible.builtin.assert:
+        that:
+          - shortener_image is string
+          - shortener_image is match('^ghcr[.]io/nikndip/java-url-shortener-ci@sha256:[0-9a-f]{64}$')
+        fail_msg: >-
+          Set SHORTENER_IMAGE or shortener_image to
+          ghcr.io/nikndip/java-url-shortener-ci@sha256:<64 lowercase hexadecimal characters>.
+
+    - name: Validate the published port and persistent volume
+      ansible.builtin.assert:
+        that:
+          - shortener_host_bind in ['127.0.0.1', '0.0.0.0']
+          - shortener_host_port | string is match('^[0-9]+$')
+          - shortener_host_port | int >= 1
+          - shortener_host_port | int <= 65535
+          - shortener_data_volume is string
+          - shortener_data_volume is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
+        fail_msg: >-
+          shortener_host_bind must be 127.0.0.1 or 0.0.0.0,
+          shortener_host_port must be 1..65535, and shortener_data_volume must be a Docker volume name.
+
+    - name: Validate the public base URL
+      ansible.builtin.assert:
+        that:
+          - shortener_base_url is string
+          - shortener_base_url is match('^https?://[^\s]+$')
+          - shortener_base_url | ansible.builtin.urlsplit('hostname') | default('', true) | length > 0
+          - shortener_base_url | ansible.builtin.urlsplit('path') in ['', '/']
+          - shortener_base_url | ansible.builtin.urlsplit('query') == ''
+          - shortener_base_url | ansible.builtin.urlsplit('fragment') == ''
+          - shortener_base_url | ansible.builtin.urlsplit('username') is none
+          - shortener_base_url | ansible.builtin.urlsplit('password') is none
+          - >-
+            shortener_base_url | ansible.builtin.urlsplit('port') is none or
+            shortener_base_url | ansible.builtin.urlsplit('port') >= 1
+          - >-
+            shortener_base_url | ansible.builtin.urlsplit('port') is none or
+            shortener_base_url | ansible.builtin.urlsplit('port') <= 65535
+        fail_msg: >-
+          shortener_base_url must be an absolute http(s) URL at the site root,
+          without credentials, query, or fragment, and with a valid port when supplied.
+
+  tasks:
+    - name: Keep the application data volume
+      community.docker.docker_volume:
+        name: "{{ shortener_data_volume }}"
+        state: present
+        recreate: never
+
+    - name: Run the published image on the managed server
+      community.docker.docker_container:
+        name: java-url-shortener
+        image: "{{ shortener_image }}"
+        pull: missing
+        state: started
+        detach: true
+        restart_policy: unless-stopped
+        user: "10001:10001"
+        command_handling: correct
+        command:
+          - --http
+          - --bind
+          - 0.0.0.0
+          - --port
+          - "8080"
+          - --base-url
+          - "{{ shortener_base_url }}"
+        published_ports:
+          - "{{ shortener_host_bind }}:{{ shortener_host_port }}:8080"
+        volumes:
+          - "{{ shortener_data_volume }}:/app/data"
+
+    - name: Wait for the HTTP health endpoint on the managed server
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ shortener_host_port }}/health"
+        method: GET
+        status_code: 200
+        return_content: true
+        use_proxy: false
+        timeout: 3
+      register: shortener_health
+      until: >-
+        shortener_health.status | default(0) == 200 and
+        shortener_health.json.status | default('') == 'ok'
+      retries: 20
+      delay: 2
+      when: not ansible_check_mode

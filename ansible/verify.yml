@@ -1,0 +1,71 @@
+---
+- name: Verify the deployed HTTP application on the managed server
+  hosts: shortener
+  gather_facts: false
+  become: false
+  vars:
+    shortener_host_port: 8080
+    shortener_probe_target: https://example.com/ci-deploy-check
+
+  pre_tasks:
+    - name: Validate the published port
+      ansible.builtin.assert:
+        that:
+          - shortener_host_port | string is match('^[0-9]+$')
+          - shortener_host_port | int >= 1
+          - shortener_host_port | int <= 65535
+        fail_msg: shortener_host_port must be 1..65535.
+
+  tasks:
+    - name: Exercise link creation and quota without following external redirects
+      no_log: true
+      block:
+        - name: Create a synthetic link with two allowed visits
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ shortener_host_port }}/api/links"
+            method: POST
+            body_format: form-urlencoded
+            body:
+              url: "{{ shortener_probe_target }}"
+              limit: "2"
+            follow_redirects: none
+            status_code: 201
+            return_content: true
+            use_proxy: false
+            timeout: 5
+          register: shortener_probe
+          changed_when: shortener_probe.status == 201
+
+        - name: Check the created link
+          ansible.builtin.assert:
+            that:
+              - shortener_probe.json.code is match('^[A-Za-z0-9]{4,32}$')
+              - shortener_probe.json.target == shortener_probe_target
+              - shortener_probe.json.limit == 2
+              - shortener_probe.json.visits == 0
+
+        - name: Spend the two allowed visits locally
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ shortener_host_port }}/{{ shortener_probe.json.code }}"
+            method: GET
+            follow_redirects: none
+            status_code: 302
+            use_proxy: false
+            timeout: 5
+          loop: [1, 2]
+          register: shortener_redirects
+
+        - name: Check that both redirects point to the synthetic target
+          ansible.builtin.assert:
+            that:
+              - item.location == shortener_probe_target
+          loop: "{{ shortener_redirects.results }}"
+
+        - name: Check that the exhausted link returns Gone
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ shortener_host_port }}/{{ shortener_probe.json.code }}"
+            method: GET
+            follow_redirects: none
+            status_code: 410
+            use_proxy: false
+            timeout: 5

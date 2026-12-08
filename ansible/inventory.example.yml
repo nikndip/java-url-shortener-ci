@@ -1,0 +1,14 @@
+---
+all:
+  children:
+    shortener:
+      hosts:
+        app:
+          ansible_host: YOUR_SERVER_HOSTNAME
+          ansible_user: YOUR_SSH_USER
+          ansible_port: 22
+          ansible_python_interpreter: /usr/bin/python3
+          # Provide the key with --private-key or an SSH config, never in Git.
+          # The SSH user needs access to the already installed Docker Engine.
+          # For a sudo-only Docker setup, enable ansible_become: true and
+          # configure passwordless sudo on the server before running deployment.

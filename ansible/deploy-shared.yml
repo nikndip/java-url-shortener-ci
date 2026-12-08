@@ -1,0 +1,27 @@
+---
+- name: Deploy the image on the shared Linux host
+  hosts: shortener
+  connection: local
+  gather_facts: false
+  vars_files:
+    - shared-ssh.yml
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    shortener_image: "{{ lookup('ansible.builtin.env', 'SHORTENER_IMAGE', default='') }}"
+
+  tasks:
+    - name: Require a published image by digest
+      ansible.builtin.assert:
+        that:
+          - shortener_image is match('^ghcr[.]io/nikndip/java-url-shortener-ci@sha256:[0-9a-f]{64}$')
+        quiet: true
+
+    - name: Apply the staging container and check its health over SSH
+      ansible.builtin.command:
+        argv: "{{ shortener_ssh_argv + ['deploy ' + shortener_image] }}"
+      register: shortener_deployment
+      changed_when: shortener_deployment.stdout == 'changed=1'
+      failed_when: >-
+        shortener_deployment.rc != 0 or
+        shortener_deployment.stdout not in ['changed=0', 'changed=1']
+      no_log: true
